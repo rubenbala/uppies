@@ -259,6 +259,19 @@ selftest :: () -> int {
         four := find_series(*out, "Four Weekly");
         check(four && four.cadence == .FOUR_WEEKLY, "recurring: every four weeks, not monthly");
         check(!find_series(*out, "Random"), "recurring: three purchases at odd gaps aren't a series");
+
+        // The 31st, seen last from two shorter months; and the 30th, which stays the 30th.
+        ends: Store;
+        array_add(*ends.accounts, .{id = "account", name = "Spending", type = .TRANSACTIONAL});
+        for int.[30, 31, 30] on(*ends, "On The 31st", 2026, 9 + it_index, it, 999);
+        for int.[30, 30, 30] on(*ends, "On The 30th", 2026, 9 + it_index, it, 5000);
+        quick_sort(ends.transactions, (a: Transaction, b: Transaction) -> int { return b.day - a.day; });
+        ends_out: Recurring_State;
+        recurring_compute(*ends_out, *ends, days_from_civil(2026, 12, 10));
+        on_31st := find_series(*ends_out, "On The 31st");
+        on_30th := find_series(*ends_out, "On The 30th");
+        check(on_31st && on_31st.next_day == days_from_civil(2026, 12, 31), "recurring: 30 Sep, 31 Oct, 30 Nov: next on 31 Dec");
+        check(on_30th && on_30th.next_day == days_from_civil(2026, 12, 30), "recurring: 30 Sep, 30 Oct, 30 Nov: next on 30 Dec");
     }
 
     // Undo: a step's edits still in place are reversed, newest first; one put
@@ -571,11 +584,171 @@ selftest :: () -> int {
               && parse_xft_dpi("Xft.dpi: 120.5") == 120.5, "Xft.dpi from the X resources");
     }
 
+    failures += test_sync();   // Last: it replaces the store.
+
     print("\n% failure(s)\n", failures);
     return ifx failures then 1 else 0;
 }
 
 #scope_file
+
+// Sync against the sample API, with this thread playing the network workers,
+// so replies arrive in the order (and with the failures) each check needs.
+// Nothing is read from or written to the user's folder.
+test_sync :: () -> int {
+    failures := 0;
+    check :: (ok: bool, what: string) #expand {
+        if !ok { print("FAIL: %\n", what); `failures += 1; }
+        else print("ok:   %\n", what);
+    }
+    persist_enabled = false;
+    settings.history = .NINETY_DAYS;   // A few pages.
+    settings.auto_refresh = 0;
+    api_init_queue();
+    sync_start("", true);
+    answer_everything();
+    loaded := store.transactions.count;
+    check(sync.phase == .READY && sync.history_complete && loaded > 2 * PAGE_SIZE, tprint("sync: loads (% transactions)", loaded));
+
+    // Two recent transactions that take a category.
+    ids: [2] string;
+    found := 0;
+    for * store.transactions {
+        if !it.categorizable || it.status == .HELD || it.category < 0 continue;
+        if store.categories[it.category].id == "takeaway" || store.categories[it.category].id == "groceries" continue;
+        ids[found] = copy_string(it.id);
+        found += 1;
+        if found == ids.count break;
+    }
+    check(found == ids.count, "sync: transactions to categorise");
+    if found < ids.count return failures;
+    original := copy_string(category_here(ids[0]));
+
+    // Two quick changes to one transaction go out one at a time, in order;
+    // another transaction's needn't wait, and they all go before paging.
+    api_submit(.TAGS, "GET", "/tags", generation = sync.generation);
+    categorise(ids[0], "takeaway");
+    categorise(ids[0], "groceries");
+    categorise(ids[1], "takeaway");
+    first := api_start_next();
+    other := api_start_next();
+    check(first && first.ref == ids[0] && contains(first.body, "takeaway") && other && other.ref == ids[1], "sync: the second change to a transaction waits for the first");
+    background := api_start_next();
+    check(background && background.kind == .TAGS && !api_start_next(), "sync: a waiting change doesn't hold up the rest");
+    answer(background);
+    answer(other);
+    answer(first);
+    second := api_start_next();
+    check(second && second.ref == ids[0] && contains(second.body, "groceries"), "sync: then the second goes out");
+    answer(second);
+    check(category_at_up(ids[0]) == "groceries" && category_here(ids[0]) == "groceries" && !sync.pending_writes.count, "sync: Up ends up with the latest change");
+
+    // Refusals put back what Up still has, not what was refused.
+    categorise(ids[0], "takeaway");
+    categorise(ids[0], original);
+    answer(api_start_next(), 500);
+    check(category_here(ids[0]) == original && sync.pending_writes.count == 1, "sync: a refused change leaves the later one in place");
+    answer(api_start_next(), 500);
+    check(category_here(ids[0]) == "groceries" && category_at_up(ids[0]) == "groceries", "sync: both refused, back to what Up has");
+    index := store_find_transaction(*store, ids[0]);
+    had := store.transactions[index].tag_count;
+    sync_add_tag(index, "selftest");
+    sync_remove_tag(index, store_find_tag(*store, "selftest"));
+    answer(api_start_next(), 500);
+    answer(api_start_next(), 500);
+    check(store.transactions[index].tag_count == had, "sync: a tag refused on and off again isn't left on");
+
+    // A refresh that reads Up before a change gets there keeps the change.
+    categorise(ids[0], "takeaway");
+    late := api_start_next();
+    sync_refresh();
+    answer_everything();
+    check(!sync.refreshing && category_here(ids[0]) == "takeaway", "sync: a refresh keeps a change made before it");
+    check(sync_meta().last_full_check_utc == 0, "sync: saved with a change unconfirmed, everything is checked next time");
+    api_execute(late);
+    api_finish(late);
+    sync_finish_writes();
+    check(!sync.pending_writes.count && sync_meta().last_full_check_utc > 0 && category_at_up(ids[0]) == "takeaway", "sync: closing waits for the change");
+
+    // A refresh that fails half way: what still arrives of it is dropped,
+    // before and during the next one.
+    for 0..1 {
+        sync_full_check();
+        accounts := api_start_next();
+        answer(api_start_next());
+        answer(api_start_next());
+        page := api_start_next();
+        answer(accounts, 503);
+        check(!sync.refreshing, "sync: a failed refresh stops");
+        if it == 1 sync_full_check();
+        answer(page);
+        answer_everything();
+        check(!sync.refreshing && store.transactions.count == loaded, tprint("sync: no transactions lost to a failed refresh, % (% of %)", ifx it then "retried" else "left at that", store.transactions.count, loaded));
+    }
+
+    // Replies that aren't JSON.
+    for Api_Kind.[.ACCOUNTS, .TRANSACTIONS] {
+        sync_refresh();
+        while true {
+            req := api_start_next();
+            if !req break;
+            if req.kind == it answer(req, 200, "<html>"); else answer(req);
+        }
+        check(!sync.refreshing && sync.error.count > 0, tprint("sync: an unreadable reply (%) ends the refresh", it));
+        sync_refresh();
+        answer_everything();
+        check(!sync.refreshing && !sync.error.count && store.transactions.count == loaded, "sync: and the next one works");
+    }
+
+    // Starting over with a change still out.
+    categorise(ids[0], "groceries");
+    late = api_start_next();
+    sync_start("", true);
+    check(!sync.pending_writes.count, "sync: starting over forgets the changes still out");
+    answer(late);
+    check(!sync.pending_writes.count, "sync: and their answers change nothing");
+    answer_everything();
+    check(sync.phase == .READY && store.transactions.count == loaded, "sync: loaded again");
+    return failures;
+}
+
+// One request answered, by the sample API or with this status, and handled.
+answer :: (req: *Api_Request, status: s32 = 0, body := "") {
+    if !req return;
+    if status {
+        req.result.status = status;
+        req.result.body = copy_string(body);
+    } else {
+        api_execute(req);
+    }
+    api_finish(req);
+    sync_update();
+}
+
+answer_everything :: () {
+    while true {
+        req := api_start_next();
+        if !req break;
+        answer(req);
+    }
+}
+
+categorise :: (id: string, category: string) {
+    sync_set_category(store_find_transaction(*store, id), store_find_category(*store, category));
+}
+
+category_here :: (id: string) -> string {
+    index := store_find_transaction(*store, id);
+    if index < 0 || store.transactions[index].category < 0 return "";
+    return store.categories[store.transactions[index].category].id;
+}
+
+category_at_up :: (id: string) -> string {
+    r := demo_execute("GET", tprint("/api/v1/transactions/%", id), "");
+    doc, ok := json_parse(r.body,, temp);
+    if !ok return "";
+    return json_string(json_at(*doc, "data", "relationships", "category", "data", "id"));
+}
 
 member_offset :: (name: string) -> s64 {
     for type_info(Theme).members if it.name == name return it.offset_in_bytes;

@@ -137,7 +137,11 @@ platform_wake :: () {
     if platform_window PostMessageW(platform_window, WM_APP_WAKE, 0, 0);
 }
 
+// Opens a web address in the browser, or a folder in Explorer. Nothing but
+// https addresses and folders on a drive: the shell would run a program.
 platform_open_url :: (url: string) {
+    on_drive := url.count >= 3 && is_alpha(url[0]) && url[1] == #char ":" && (url[2] == #char "/" || url[2] == #char "\\");
+    if !begins_with(url, "https://") && !(on_drive && is_directory(url)) return;
     ShellExecuteW(null, utf8_to_wide("open",, temp), utf8_to_wide(url,, temp), null, null, SW_SHOWNORMAL);
 }
 
@@ -266,7 +270,7 @@ platform_aes_gcm_encrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8)
     k, key_ok := aes_gcm_key(key);
     if !key_ok || nonce.count != AES_NONCE_SIZE return .[], tag, false;
     defer BCryptDestroyKey(k);
-    cipher := NewArray(plain.count, u8, initialized = false);
+    cipher := NewArray(plain.count, u8, initialize = false);
     info := aes_gcm_info(nonce, aad, *tag);
     written: u32;
     status := BCryptEncrypt(k, plain.data, cast(u32) plain.count, *info, null, 0, cipher.data, cast(u32) cipher.count, *written, 0);
@@ -280,7 +284,7 @@ platform_aes_gcm_decrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, cipher: [] u8
     k, key_ok := aes_gcm_key(key);
     if !key_ok || nonce.count != AES_NONCE_SIZE return .[], false;
     defer BCryptDestroyKey(k);
-    plain := NewArray(cipher.count, u8, initialized = false);
+    plain := NewArray(cipher.count, u8, initialize = false);
     tag_copy := tag;
     info := aes_gcm_info(nonce, aad, *tag_copy);
     written: u32;

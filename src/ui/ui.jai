@@ -43,6 +43,12 @@ buffer_set :: (b: *Text_Buffer, s: string) {
     b.count = cast(s32) n;
 }
 
+// Empties a buffer that held a secret, leaving nothing of it in memory.
+buffer_wipe :: (b: *Text_Buffer) {
+    memset(b.data.data, 0, b.data.count);
+    b.count = 0;
+}
+
 Scroll :: struct {
     pos:    float;   // Pixels.
     target: float;

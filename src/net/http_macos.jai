@@ -5,7 +5,8 @@
 //
 // The session is ephemeral: no cookies, cache or credentials ever reach the
 // disk. Each request hands NSURLSession a completion block, then waits on a
-// semaphore that the block signals.
+// semaphore that the block signals. The session's delegate is there only to
+// refuse redirects.
 
 http_init :: (user_agent: string) -> bool {
     init_objective_c();
@@ -25,7 +26,18 @@ http_init :: (user_agent: string) -> bool {
     agent := objc_call(objc_getClass("NSDictionary"), sel.dictionaryWithObject_forKey_, NSString.getTempString(user_agent), NSString.getTempString("User-Agent"));
     objc_call(config, sel.setHTTPAdditionalHeaders_, agent);
 
-    session = objc_call(objc_getClass("NSURLSession"), sel.sessionWithConfiguration_, config);
+    // Redirects aren't followed: the headers, and the token in them, would go
+    // along to wherever one points. The API has none; one is a failed request.
+    delegate_class := objc_allocateClassPair(objc_getClass("NSObject"), "UppiesHttpDelegate");
+    if !delegate_class {
+        log_error("Could not create the NSURLSession delegate.\n");
+        return false;
+    }
+    objc_add_instance_method(delegate_class, refuse_redirect, "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:");
+    objc_finalize_class(delegate_class);
+    delegate := objc_init(objc_alloc(delegate_class));   // The session keeps it.
+
+    session = objc_call(objc_getClass("NSURLSession"), sel.sessionWithConfiguration_delegate_delegateQueue_, config, delegate, null);
     if !session {
         log_error("Could not create an NSURLSession.\n");
         return false;
@@ -111,6 +123,11 @@ http_request :: (host: string, method: string, path: string, headers: string, bo
     if wait.data {
         bytes  := NSData.bytes(wait.data);
         length := NSData.length(wait.data);
+        if length > MAX_RESPONSE_BYTES {
+            result.status = 0;
+            result.error = copy_string("The response was too large.");
+            return result;
+        }
         if bytes && length result.body = copy_string(to_string(cast(*u8) bytes, cast(s64) length));
     }
     return result;
@@ -130,7 +147,7 @@ Selectors :: struct {
     setRequestCachePolicy_: Selector;
     dictionaryWithObject_forKey_: Selector;
     setHTTPAdditionalHeaders_: Selector;
-    sessionWithConfiguration_: Selector;
+    sessionWithConfiguration_delegate_delegateQueue_: Selector;
     invalidateAndCancel: Selector;
     requestWithURL_: Selector;
     setHTTPMethod_: Selector;
@@ -159,6 +176,9 @@ objc_call :: (self: *void, s: Selector, a: *void) -> *void {
 }
 objc_call :: (self: *void, s: Selector, a: *void, b: *void) -> *void {
     return (cast(#type (*void, Selector, *void, *void) -> *void #c_call) objc_msgSend)(self, s, a, b);
+}
+objc_call :: (self: *void, s: Selector, a: *void, b: *void, c: *void) -> *void {
+    return (cast(#type (*void, Selector, *void, *void, *void) -> *void #c_call) objc_msgSend)(self, s, a, b, c);
 }
 objc_call_bytes :: (self: *void, s: Selector, bytes: *void, length: u64) -> *void {
     return (cast(#type (*void, Selector, *void, u64) -> *void #c_call) objc_msgSend)(self, s, bytes, length);
@@ -208,6 +228,15 @@ http_completed :: (block: *Http_Block, data: *NSData, response: *void, error: *N
     if response wait.response = retain(cast(*NSObject) response);
     if error    wait.error    = retain(error);
     dispatch_semaphore_signal(wait.semaphore);
+}
+
+// The delegate's answer to a redirect: calls the block it is handed with no
+// request to follow, so the task completes with the redirect itself. (Tasks
+// with a completion handler still ask their delegate this.) Any block starts
+// with the fields of Http_Block up to `invoke`.
+refuse_redirect :: (self: id, _sel: Selector, _session: id, task: id, response: id, request: id, completion: id) #c_call {
+    block := cast(*Http_Block) completion;
+    (cast(#type (*void, *void) -> void #c_call) block.invoke)(block, null);
 }
 
 transport_error :: (result_in: Http_Result, error: *NSError) -> Http_Result {

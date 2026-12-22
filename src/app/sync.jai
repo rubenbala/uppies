@@ -22,11 +22,13 @@
 //             again. Every FULL_CHECK_DAYS the whole history is read again in
 //             the background, and replaces the store in one step.
 //
-// Each connection is a generation: replies to an older one are dropped.
+// Each connection is a generation: replies to an older one are dropped. So
+// are those of a refresh that was given up on (refresh_id), which would
+// otherwise pass for the next one's.
 // Transient failures (network, 429, 5xx) retry with backoff; a 401 stops
 // everything and asks for a new token. Writes (category, tags) apply at
 // once, are rolled back if the API refuses them, and can be undone
-// (undo.jai).
+// (undo.jai). At exit the app waits a moment for those still out.
 
 Sync_Phase :: enum u8 { OFFLINE; CONNECTING; LOADING; READY; }
 Refresh_Kind :: enum u8 { RECENT; CATCH_UP; FULL; }
@@ -53,6 +55,7 @@ Sync :: struct {
     oldest_loaded_utc:    s64;
 
     refreshing:      bool;
+    refresh_id:      u32;      // Its requests carry it.
     refresh_batch:   [..] Transaction;
     refresh_window:  s64;
     refresh_waiting: int;
@@ -88,7 +91,8 @@ Sync :: struct {
     new_secret_for: string;
     webhook_busy:   int;
 
-    pending_writes: int;
+    pending_writes: [..] Pending_Write;   // Oldest first.
+    write_next:     u32;
 
     // Writes made together (to several transactions at once) report in one
     // toast, once the last of them is answered.
@@ -109,12 +113,25 @@ Write_Batch :: struct {
     undo:    u32;      // The undo step of its writes, for the toast's Undo button.
 }
 
+// A category or tag change that Up hasn't answered yet. Strings on the heap.
+Pending_Write :: struct {
+    id:     u32;      // Its request carries it.
+    kind:   Api_Kind;
+    txn_id: string;
+    label:  string;   // Tags: which one.
+    before: string;   // What a refusal puts back. SET_CATEGORY: the category id ("": none); tags: the label if it was on, else "".
+    after:  string;   // What the store shows meanwhile.
+}
+
+WAIT_FOR_WRITES :: 5.0;   // Seconds, at exit.
+
 sync: Sync;
 
 sync_start :: (token: string, demo: bool) {
     sync_reset_data();
-    free(sync.token);
-    sync.token = copy_string(token);
+    new_token := copy_string(token);
+    wipe_and_free(*sync.token);
+    sync.token = new_token;
     sync.demo = demo;
     api_set_demo(demo);
     api_set_token(ifx demo then "up:demo:sample" else token);
@@ -138,7 +155,9 @@ sync_meta :: () -> Store_File_Meta {
     m: Store_File_Meta;
     m.saved_utc           = platform_local_time().utc_seconds;
     m.last_sync_utc       = sync.last_sync_utc;
-    m.last_full_check_utc = sync.last_full_check_utc;
+    // With changes Up hasn't confirmed, what is saved may differ from what Up
+    // has: a full check settles it, should this be what the app opens next.
+    m.last_full_check_utc = ifx sync.pending_writes.count then 0 else sync.last_full_check_utc;
     m.history             = cast(u8) sync.loaded_history;
     m.history_complete    = sync.history_complete;
     m.oldest_loaded_utc   = sync.oldest_loaded_utc;
@@ -166,9 +185,21 @@ sync_disconnect :: () {
     sync_reset_data();
     sync.phase = .OFFLINE;
     sync.connected = false;
-    free(sync.token);
-    sync.token = "";
+    wipe_and_free(*sync.token);
     api_set_token("");
+}
+
+// At exit: gives changes still on their way to Up a moment to get there.
+// (Saving with some unconfirmed is safe too: see sync_meta.)
+sync_finish_writes :: () {
+    give_up := seconds_since_init() + WAIT_FOR_WRITES;
+    while sync.pending_writes.count && seconds_since_init() < give_up {
+        for req: api_take_completed() {
+            if req.write handle_reply(req);   // Anything else would only ask for more.
+            api_free(req);
+        }
+        if sync.pending_writes.count sleep_milliseconds(10);
+    }
 }
 
 // Forgets everything loaded (and saved) and loads it all again.
@@ -224,14 +255,13 @@ sync_load_progress :: () -> float {
 sync_set_category :: (txn_index: s32, category: s32) {
     if txn_index < 0 || txn_index >= store.transactions.count return;
     t := *store.transactions[txn_index];
-    previous := t.category;
-    if previous == category return;
-    body := ifx category >= 0 then tprint("{\"data\":{\"type\":\"categories\",\"id\":\"%\"}}", store.categories[category].id) else "{\"data\":null}";
+    if t.category == category return;
+    before := ifx t.category >= 0 then store.categories[t.category].id else "";
+    after  := ifx category >= 0 then store.categories[category].id else "";
+    body := ifx category >= 0 then tprint("{\"data\":{\"type\":\"categories\",\"id\":\"%\"}}", after) else "{\"data\":null}";
     store_set_category(*store, txn_index, category);
-    undo_note(.CATEGORY, t.id, ifx previous >= 0 then store.categories[previous].id else "", ifx category >= 0 then store.categories[category].id else "");
-    note_edit(t.id);
-    sync.pending_writes += 1;
-    api_submit(.SET_CATEGORY, "PATCH", tprint("/transactions/%/relationships/category", t.id), body, ref = t.id, arg = ifx previous >= 0 then store.categories[previous].id else "", arg_int = category, urgent = true, batch = join_batch());
+    undo_note(.CATEGORY, t.id, before, after);
+    submit_write(.SET_CATEGORY, "PATCH", "category", body, t.id, "", before, after);
 }
 
 sync_add_tag :: (txn_index: s32, label: string) {
@@ -242,10 +272,8 @@ sync_add_tag :: (txn_index: s32, label: string) {
     if txn_has_tag(t, tag) return;
     store_add_tag(*store, txn_index, tag);
     undo_note(.ADD_TAG, t.id, "", label);
-    note_edit(t.id);
-    sync.pending_writes += 1;
     body := tprint("{\"data\":[{\"type\":\"tags\",\"id\":\"%\"}]}", json_escape(label));
-    api_submit(.ADD_TAG, "POST", tprint("/transactions/%/relationships/tags", t.id), body, ref = t.id, arg = label, urgent = true, batch = join_batch());
+    submit_write(.ADD_TAG, "POST", "tags", body, t.id, label, "", label);
 }
 
 sync_remove_tag :: (txn_index: s32, tag: s32) {
@@ -254,10 +282,8 @@ sync_remove_tag :: (txn_index: s32, tag: s32) {
     label := store.tags[tag].label;
     store_remove_tag(*store, txn_index, tag);
     undo_note(.REMOVE_TAG, t.id, "", label);
-    note_edit(t.id);
-    sync.pending_writes += 1;
     body := tprint("{\"data\":[{\"type\":\"tags\",\"id\":\"%\"}]}", json_escape(label));
-    api_submit(.REMOVE_TAG, "DELETE", tprint("/transactions/%/relationships/tags", t.id), body, ref = t.id, arg = label, urgent = true, batch = join_batch());
+    submit_write(.REMOVE_TAG, "DELETE", "tags", body, t.id, label, label, "");
 }
 
 // Groups the writes made until sync_batch_end into one toast, shown when the
@@ -420,7 +446,8 @@ sync_reset_data :: () {
     set_string(*sync.logs_next, "");
     set_string(*sync.new_secret, "");
     set_string(*sync.new_secret_for, "");
-    sync.pending_writes = 0;
+    for * sync.pending_writes free_write(it);
+    sync.pending_writes.count = 0;   // Their replies find nothing to settle.
     sync.webhook_busy = 0;
 }
 
@@ -487,12 +514,14 @@ start_refresh :: (kind: Refresh_Kind, manual := false) {
     for * sync.refresh_batch free_transaction(it);
     sync.refresh_batch.count = 0;
     clear_edits();
+    for sync.pending_writes note_edit(it.txn_id);   // Up may answer before it has them.
     sync.refresh_waiting = 2;
+    sync.refresh_id += 1;
     g := sync.generation;
-    api_submit(.ACCOUNTS, "GET", tprint("/accounts?%", query_param("page[size]", "100")), generation = g, arg = "refresh");
+    api_submit(.ACCOUNTS, "GET", tprint("/accounts?%", query_param("page[size]", "100")), generation = g, refresh = sync.refresh_id);
     path := tprint("/transactions?%", query_param("page[size]", tprint("%", PAGE_SIZE)));
     if window > 0 path = tprint("%&%", path, query_param("filter[since]", format_rfc3339_utc(window)));
-    api_submit(.TRANSACTIONS, "GET", path, generation = g, arg = "refresh", window_since = window);
+    api_submit(.TRANSACTIONS, "GET", path, generation = g, refresh = sync.refresh_id, window_since = window);
 }
 
 // A full check is due when the history is complete and hasn't been read
@@ -538,6 +567,61 @@ keep_local_edits :: (batch: [] Transaction) {
     }
 }
 
+// Sends a change already made in the store, and keeps how to put it back.
+submit_write :: (kind: Api_Kind, method: string, relationship: string, body: string, txn_id: string, label: string, before: string, after: string) {
+    note_edit(txn_id);
+    sync.write_next += 1;
+    w := array_add(*sync.pending_writes);
+    w.id     = sync.write_next;
+    w.kind   = kind;
+    w.txn_id = copy_string(txn_id);
+    w.label  = copy_string(label);
+    w.before = copy_string(before);
+    w.after  = copy_string(after);
+    api_submit(kind, method, tprint("/transactions/%/relationships/%", txn_id, relationship), body, ref = txn_id, urgent = true, batch = join_batch(), write = w.id);
+}
+
+free_write :: (w: *Pending_Write) {
+    free(w.txn_id); free(w.label); free(w.before); free(w.after);
+}
+
+// Up answered a write. A refused one is put back, unless the same thing has
+// been changed again since: then that write takes over what to put back,
+// should it be refused as well.
+settle_write :: (req: *Api_Request, ok: bool) {
+    index := -1;
+    for sync.pending_writes if it.id == req.write { index = it_index; break; }
+    if index < 0 return;   // From before a reload.
+    w := sync.pending_writes[index];
+    array_ordered_remove_by_index(*sync.pending_writes, index);
+    if !ok {
+        later: *Pending_Write;
+        for * sync.pending_writes {
+            if it.id < w.id || it.txn_id != w.txn_id || (it.kind == .SET_CATEGORY) != (w.kind == .SET_CATEGORY) || it.label != w.label continue;
+            later = it;
+            break;
+        }
+        if later set_string(*later.before, w.before);
+        else     put_back(w);
+    }
+    free_write(*w);
+    if !sync.pending_writes.count local_data_touch();   // Everything saved is confirmed now.
+}
+
+put_back :: (w: Pending_Write) {
+    index := store_find_transaction(*store, w.txn_id);
+    if index < 0 return;
+    t := *store.transactions[index];
+    if w.kind == .SET_CATEGORY {
+        if t.category == store_find_category(*store, w.after) store_set_category(*store, index, store_find_category(*store, w.before));
+        return;
+    }
+    tag := store_find_tag(*store, w.label);
+    if tag < 0 return;
+    if w.before.count store_add_tag(*store, index, tag);
+    else              store_remove_tag(*store, index, tag);
+}
+
 finish_sync :: () {
     lt := platform_local_time();
     sync.last_sync_utc = lt.utc_seconds;
@@ -564,19 +648,29 @@ fail :: (req: *Api_Request, what: string) {
         app_toast(.ERROR, "Up rejected the access token. Reconnect in Settings.");
         return;
     }
-    if transient(req) {
-        delay := cast(float64) min(5 * (1 << min(sync.retry_attempts, 4)), 120);
-        if req.result.retry_after > 0 delay = max(delay, cast(float64) req.result.retry_after);
-        sync.retry_attempts += 1;
-        sync.retry_at = ui.time + delay;
-        r := array_add(*retries);
-        r.kind = req.kind;
-        r.method = copy_string(req.method);
-        r.path = copy_string(req.path);
-        r.arg = copy_string(req.arg);
-        r.window_since = req.window_since;
-        r.generation = req.generation;
-    }
+    if transient(req) retry_later(req);
+}
+
+// An answer that isn't the JSON it should be (a proxy's page, a reply cut
+// short): asked for again, like any other failure that may pass.
+fail_unreadable :: (req: *Api_Request, what: string) {
+    set_string(*sync.error, tprint("%: the response could not be read.", what));
+    sync.error_status = req.result.status;
+    retry_later(req);
+}
+
+retry_later :: (req: *Api_Request) {
+    delay := cast(float64) min(5 * (1 << min(sync.retry_attempts, 4)), 120);
+    if req.result.retry_after > 0 delay = max(delay, cast(float64) req.result.retry_after);
+    sync.retry_attempts += 1;
+    sync.retry_at = ui.time + delay;
+    r := array_add(*retries);
+    r.kind = req.kind;
+    r.method = copy_string(req.method);
+    r.path = copy_string(req.path);
+    r.arg = copy_string(req.arg);
+    r.window_since = req.window_since;
+    r.generation = req.generation;
 }
 
 retry_pending :: () {
@@ -596,6 +690,7 @@ handle_reply :: (req: *Api_Request) {
     sync_kind := req.kind == .PING || req.kind == .ACCOUNTS || req.kind == .CATEGORIES || req.kind == .TAGS || req.kind == .TRANSACTIONS
               || req.kind == .WEBHOOKS || req.kind == .WEBHOOK_LOGS || req.kind == .WEBHOOK_CREATE || req.kind == .WEBHOOK_DELETE || req.kind == .WEBHOOK_PING;
     if sync_kind && req.generation != sync.generation return;
+    if req.refresh && (!sync.refreshing || req.refresh != sync.refresh_id) return;   // Given up on.
 
     ok := api_ok(req);
     if req.kind == {
@@ -633,21 +728,24 @@ handle_reply :: (req: *Api_Request) {
 
         case .ACCOUNTS;
             if !ok {
-                if req.arg == "refresh" refresh_failed(req); else fail(req, "Loading accounts");
+                if req.refresh refresh_failed(req, api_error_message(req), transient(req)); else fail(req, "Loading accounts");
                 return;
             }
             doc, parsed := json_parse(req.result.body,, temp);
-            if !parsed { set_string(*sync.error, "Accounts: the response could not be read."); return; }
+            if !parsed {
+                if req.refresh refresh_failed(req, UNREADABLE, true); else fail_unreadable(req, "Loading accounts");
+                return;
+            }
             incoming: [..] Account;
             incoming.allocator = temp;
             for * json_array(json_get(*doc, "data")) array_add(*incoming, parse_account(it));
             store_merge_accounts(*store, incoming);
             next := json_string(json_at(*doc, "links", "next"));
             if next.count {
-                api_submit(.ACCOUNTS, "GET", next, generation = req.generation, arg = req.arg);
+                api_submit(.ACCOUNTS, "GET", next, generation = req.generation, refresh = req.refresh);
                 return;
             }
-            if req.arg == "refresh" {
+            if req.refresh {
                 refresh_part_done();
                 return;
             }
@@ -659,7 +757,7 @@ handle_reply :: (req: *Api_Request) {
         case .CATEGORIES;
             if !ok { fail(req, "Loading categories"); return; }
             doc, parsed := json_parse(req.result.body,, temp);
-            if !parsed return;
+            if !parsed { fail_unreadable(req, "Loading categories"); return; }
             incoming: [..] Category;
             incoming.allocator = temp;
             for * json_array(json_get(*doc, "data")) array_add(*incoming, parse_category(it));
@@ -671,7 +769,7 @@ handle_reply :: (req: *Api_Request) {
         case .TAGS;
             if !ok { fail(req, "Loading tags"); return; }
             doc, parsed := json_parse(req.result.body,, temp);
-            if !parsed return;
+            if !parsed { fail_unreadable(req, "Loading tags"); return; }
             for * json_array(json_get(*doc, "data")) store_intern_tag(*store, json_string(json_get(it, "id")));
             next := json_string(json_at(*doc, "links", "next"));
             if next.count api_submit(.TAGS, "GET", next, generation = req.generation);
@@ -679,13 +777,12 @@ handle_reply :: (req: *Api_Request) {
 
         case .TRANSACTIONS;
             if !ok {
-                if req.arg == "refresh" refresh_failed(req); else fail(req, "Loading transactions");
+                if req.refresh refresh_failed(req, api_error_message(req), transient(req)); else fail(req, "Loading transactions");
                 return;
             }
             doc, parsed := json_parse(req.result.body,, temp);
             if !parsed {
-                set_string(*sync.error, "Transactions: the response could not be read.");
-                if req.arg == "refresh" sync.refreshing = false;
+                if req.refresh refresh_failed(req, UNREADABLE, true); else fail_unreadable(req, "Loading transactions");
                 return;
             }
             batch: [..] Transaction;
@@ -693,10 +790,10 @@ handle_reply :: (req: *Api_Request) {
             for * json_array(json_get(*doc, "data")) array_add(*batch, parse_transaction(it, *store));
             next := json_string(json_at(*doc, "links", "next"));
 
-            if req.arg == "refresh" {
+            if req.refresh {
                 for batch array_add(*sync.refresh_batch, it);
                 if next.count {
-                    api_submit(.TRANSACTIONS, "GET", next, generation = req.generation, arg = "refresh", window_since = req.window_since);
+                    api_submit(.TRANSACTIONS, "GET", next, generation = req.generation, refresh = req.refresh, window_since = req.window_since);
                 } else {
                     // The window is complete: merge it as one truth.
                     known := 0;
@@ -724,28 +821,15 @@ handle_reply :: (req: *Api_Request) {
             }
 
         case .SET_CATEGORY;
-            sync.pending_writes -= 1;
-            if !ok {
-                // Put it back.
-                index := store_find_transaction(*store, req.ref);
-                if index >= 0 store_set_category(*store, index, store_find_category(*store, req.arg));
-            }
+            settle_write(req, ok);
             if !batch_reply(req, ok) && !ok app_toast(.ERROR, tprint("Category not changed: %", api_error_message(req)));
 
         case .ADD_TAG;
-            sync.pending_writes -= 1;
-            if !ok {
-                index := store_find_transaction(*store, req.ref);
-                if index >= 0 store_remove_tag(*store, index, store_find_tag(*store, req.arg));
-            }
+            settle_write(req, ok);
             if !batch_reply(req, ok) && !ok app_toast(.ERROR, tprint("Tag not added: %", api_error_message(req)));
 
         case .REMOVE_TAG;
-            sync.pending_writes -= 1;
-            if !ok {
-                index := store_find_transaction(*store, req.ref);
-                if index >= 0 store_add_tag(*store, index, store_find_tag(*store, req.arg));
-            }
+            settle_write(req, ok);
             if !batch_reply(req, ok) && !ok app_toast(.ERROR, tprint("Tag not removed: %", api_error_message(req)));
 
         case .ATTACHMENT;
@@ -849,20 +933,23 @@ refresh_part_done :: () {
     continue_after_refresh();
 }
 
-refresh_failed :: (req: *Api_Request) {
+UNREADABLE :: "the response could not be read.";
+
+// Gives up on the refresh; what is still to come of it is dropped. `again`:
+// the reason may pass, so it is worth trying again soon.
+refresh_failed :: (req: *Api_Request, message: string, again: bool) {
     sync.refreshing = false;
     clear_edits();
     for * sync.refresh_batch free_transaction(it);
     sync.refresh_batch.count = 0;
     // A catch-up that couldn't finish is tried again soon, whatever the
     // automatic refresh setting.
-    if sync.refresh_kind == .CATCH_UP && transient(req) sync.catch_up_at = ui.time + 30;
-    message := api_error_message(req);
+    if sync.refresh_kind == .CATCH_UP && again sync.catch_up_at = ui.time + 30;
     set_string(*sync.error, tprint("Refresh failed: %", message));
     sync.error_status = req.result.status;
     if req.result.status == 401 sync.auth_failed = true;
     // Try again on the next automatic refresh, or sooner when it was transient.
-    if transient(req) sync.next_auto = ui.time + 30;
+    if again sync.next_auto = ui.time + 30;
     if sync.refresh_manual app_toast(.ERROR, tprint("Refresh failed: %", message));
 }
 

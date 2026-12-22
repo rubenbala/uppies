@@ -4,7 +4,9 @@
 // frame takes whatever has completed (api_take_completed); a worker that
 // finishes a request posts a message that wakes the UI loop. Two workers let
 // a user action (categorising, tagging) go out while a long history sync is
-// paging in the background; actions also jump the queue.
+// paging in the background; actions also jump the queue, in the order they
+// were made. Writes to one transaction go out one at a time: the next waits
+// for the last one's answer, so Up always ends up with the latest.
 //
 // In sample-data mode the same requests are answered by an in-process
 // simulation of the API (demo.jai), with realistic latency, so every code
@@ -13,6 +15,10 @@
 API_HOST   :: "api.up.com.au";
 API_PREFIX :: "/api/v1";
 PAGE_SIZE  :: 100;   // The largest page the API serves.
+
+// The most a reply may hold, decompressed (http_*.jai): a page is a few
+// hundred kilobytes.
+MAX_RESPONSE_BYTES :: 32 * 1024 * 1024;
 
 Api_Kind :: enum u8 {
     PING;
@@ -39,12 +45,14 @@ Api_Request :: struct {
     body:    string;
     headers: string;
     demo:    bool;
+    urgent:  bool;        // Ahead of everything that isn't.
 
     // Context for whoever handles the reply.
     generation:   u32;    // Replies from an abandoned sync are dropped.
+    refresh:      u32;    // The refresh it is part of (0: none); an abandoned one's replies are dropped.
+    write:        u32;    // Sync's record of a write (0: not one).
     ref:          string; // The resource concerned (transaction or webhook id).
-    arg:          string; // Category id, tag label...
-    arg_int:      s64;
+    arg:          string; // What it is for, where the kind doesn't say: "catch-up", "more", "test".
     window_since: s64 = -1;
     batch:        u32;    // Writes made together report as one (0: on its own).
 
@@ -67,8 +75,7 @@ api_stats: Api_Stats;
 
 api_init :: () -> bool {
     if !http_init(tprint("Uppies/% (%; +https://api.up.com.au)", APP_VERSION, PLATFORM_NAME)) return false;
-    init(*api.mutex);
-    init(*api.semaphore);
+    api_init_queue();
     for * api.workers {
         thread_init(it, worker_proc);
         thread_start(it);
@@ -76,8 +83,14 @@ api_init :: () -> bool {
     return true;
 }
 
+// Just the queue. The self-test stops here and plays the workers itself.
+api_init_queue :: () {
+    init(*api.mutex);
+    init(*api.semaphore);
+}
+
 api_set_token :: (token: string) {
-    free(api.auth_header);
+    wipe_and_free(*api.auth_header);
     api.auth_header = sprint("Authorization: Bearer %\r\nAccept: application/json\r\n", token);
 }
 
@@ -89,7 +102,7 @@ api_is_demo :: () -> bool { return api.demo; }
 
 // Builds and queues a request. `path` is relative to API_PREFIX, or an
 // absolute https://api.up.com.au URL (the API's paging links).
-api_submit :: (kind: Api_Kind, method: string, path: string, body := "", generation: u32 = 0, ref := "", arg := "", arg_int: s64 = 0, window_since: s64 = -1, urgent := false, batch: u32 = 0) {
+api_submit :: (kind: Api_Kind, method: string, path: string, body := "", generation: u32 = 0, ref := "", arg := "", window_since: s64 = -1, urgent := false, batch: u32 = 0, refresh: u32 = 0, write: u32 = 0) {
     req := New(Api_Request);
     req.kind = kind;
     req.method = copy_string(method);
@@ -106,12 +119,16 @@ api_submit :: (kind: Api_Kind, method: string, path: string, body := "", generat
     req.generation = generation;
     req.ref = copy_string(ref);
     req.arg = copy_string(arg);
-    req.arg_int = arg_int;
     req.window_since = window_since;
     req.batch = batch;
+    req.refresh = refresh;
+    req.write = write;
+    req.urgent = urgent;
 
     lock(*api.mutex);
-    if urgent array_insert_at(*api.pending, req, 0);
+    at := api.pending.count;
+    if urgent { at = 0; while at < api.pending.count && api.pending[at].urgent at += 1; }
+    if at < api.pending.count array_insert_at(*api.pending, req, at);
     else array_add(*api.pending, req);
     api.in_flight += 1;
     unlock(*api.mutex);
@@ -154,10 +171,47 @@ api_in_flight :: () -> int {
 }
 
 api_free :: (req: *Api_Request) {
-    free(req.method); free(req.path); free(req.body); free(req.headers);
+    wipe_and_free(*req.headers);   // They hold the token.
+    free(req.method); free(req.path); free(req.body);
     free(req.ref); free(req.arg);
     free(req.result.body); free(req.result.error);
     free(req);
+}
+
+// What a worker does with a request, in three steps: takes the next that may
+// go out (null: none), sends it, and hands back the answer.
+
+api_start_next :: () -> *Api_Request {
+    lock(*api.mutex);
+    defer unlock(*api.mutex);
+    for req: api.pending {
+        if must_wait(req) continue;
+        array_ordered_remove_by_index(*api.pending, it_index);
+        array_add(*api.running, req);
+        return req;
+    }
+    // Only writes waiting for an earlier one (each request signals once, so
+    // there is one here): api_finish signals again for it.
+    if api.pending.count api.held_back += 1;
+    return null;
+}
+
+api_execute :: (req: *Api_Request) {
+    start := seconds_since_init();
+    if req.demo req.result = demo_execute(req.method, req.path, req.body);
+    else        req.result = http_request(API_HOST, req.method, req.path, req.headers, req.body);
+    req.elapsed_ms = cast(float) ((seconds_since_init() - start) * 1000);
+}
+
+api_finish :: (req: *Api_Request) {
+    lock(*api.mutex);
+    array_add(*api.completed, req);
+    array_unordered_remove_by_value(*api.running, req);
+    api.in_flight -= 1;
+    held_back := api.held_back;
+    api.held_back = 0;
+    unlock(*api.mutex);
+    for 1..held_back signal(*api.semaphore);
 }
 
 // A readable message for a failed request.
@@ -199,8 +253,10 @@ Api_State :: struct {
     mutex:     Mutex;
     semaphore: Semaphore;
     workers:   [2] Thread;
-    pending:   [..] *Api_Request;
+    pending:   [..] *Api_Request;   // Urgent ones first; each part oldest first.
+    running:   [..] *Api_Request;   // With a worker.
     completed: [..] *Api_Request;
+    held_back: int;                 // Signals used up on writes that had to wait.
     in_flight: int;
     auth_header: string;
     demo: bool;
@@ -208,30 +264,23 @@ Api_State :: struct {
 
 api: Api_State;
 
+writes_transaction :: (kind: Api_Kind) -> bool { return kind == .SET_CATEGORY || kind == .ADD_TAG || kind == .REMOVE_TAG; }
+
+// A write behind another to the same transaction that is still out. (Those
+// queued are oldest first, so the first one found of them is the next due.)
+must_wait :: (req: *Api_Request) -> bool {
+    if !writes_transaction(req.kind) return false;
+    for api.running if writes_transaction(it.kind) && it.ref == req.ref return true;
+    return false;
+}
+
 worker_proc :: (thread: *Thread) -> s64 {
     while true {
         wait_for(*api.semaphore);
-        lock(*api.mutex);
-        req: *Api_Request;
-        if api.pending.count {
-            req = api.pending[0];
-            array_ordered_remove_by_index(*api.pending, 0);
-        }
-        unlock(*api.mutex);
+        req := api_start_next();
         if !req continue;
-
-        start := seconds_since_init();
-        if req.demo {
-            req.result = demo_execute(req.method, req.path, req.body);
-        } else {
-            req.result = http_request(API_HOST, req.method, req.path, req.headers, req.body);
-        }
-        req.elapsed_ms = cast(float) ((seconds_since_init() - start) * 1000);
-
-        lock(*api.mutex);
-        array_add(*api.completed, req);
-        api.in_flight -= 1;
-        unlock(*api.mutex);
+        api_execute(req);
+        api_finish(req);
         platform_wake();
         reset_temporary_storage();
     }

@@ -73,7 +73,7 @@ store_file_save :: (s: *Store, meta: Store_File_Meta, secret: string) {
     writer_init();
     lock(*writer.mutex);
     if writer.job_payload.count wipe_and_free(*writer.job_payload);
-    free(writer.job_secret);
+    wipe_and_free(*writer.job_secret);
     writer.job_payload = payload;
     writer.job_secret = copy_string(secret);
     writer.job_generation = writer.generation;
@@ -189,6 +189,21 @@ store_file_roundtrip_test :: (s: *Store, out: *Store, meta: Store_File_Meta, sec
     return status;
 }
 
+// For financial data and secrets: zeroes the memory before handing it back.
+wipe_and_free :: (bytes: *[] u8) {
+    if bytes.data memset(bytes.data, 0, bytes.count);
+    array_free(bytes.*);
+    bytes.* = .[];
+}
+
+wipe_and_free :: (text: *string) {
+    if text.count {
+        memset(text.data, 0, text.count);
+        free(text.*);
+    }
+    text.* = "";
+}
+
 #scope_file
 
 store_path_override: string;   // Self-test only.
@@ -245,7 +260,7 @@ writer_proc :: (thread: *Thread) -> s64 {
 
         file, ok := encrypt_file(payload, secret);
         wipe_and_free(*payload);
-        free(secret);
+        wipe_and_free(*secret);
         path := store_file_path();
         written := false;
         if ok {
@@ -281,7 +296,7 @@ encrypt_file :: (payload: [] u8, secret: string) -> [] u8, bool {
     defer free(wrapped);
 
     header_size := HEADER_FIXED + wrapped.count;
-    file := NewArray(header_size + payload.count + AES_TAG_SIZE, u8, initialized = false);
+    file := NewArray(header_size + payload.count + AES_TAG_SIZE, u8, initialize = false);
     memcpy(file.data, FILE_MAGIC.data, 8);
     write_u32(file, 8, FILE_VERSION);
     write_u32(file, 12, cast(u32) wrapped.count);
@@ -297,12 +312,6 @@ encrypt_file :: (payload: [] u8, secret: string) -> [] u8, bool {
     return file, true;
 }
 
-// The plaintext is financial data: zero it before handing memory back.
-wipe_and_free :: (bytes: *[] u8) {
-    if bytes.data memset(bytes.data, 0, bytes.count);
-    array_free(bytes.*);
-    bytes.* = .[];
-}
 
 read_u32 :: (b: [] u8, at: s64) -> u32 { v: u32; memcpy(*v, b.data + at, 4); return v; }
 read_u64 :: (b: [] u8, at: s64) -> u64 { v: u64; memcpy(*v, b.data + at, 8); return v; }

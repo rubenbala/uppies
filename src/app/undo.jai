@@ -9,8 +9,7 @@
 // Only edits that are still in place are reversed: a write that failed was
 // already put back, and a transaction changed since (here, in the Up app, or
 // by a refresh) is left as it is now. Undo waits while writes are still on
-// their way: two workers send them, and the reverse of an edit mustn't
-// overtake the edit itself.
+// their way: only once they are answered is it known what is in place.
 //
 // Steps are kept for this connection only, the last UNDO_DEPTH of them.
 
@@ -92,7 +91,7 @@ undo_latest :: () -> u32 {
 undo_last :: (id: u32 = 0) {
     if !undo.steps.count { app_toast(.INFO, "Nothing to undo."); return; }
     if id && id != undo_latest() return;
-    if sync.pending_writes > 0 { app_toast(.INFO, "Still saving the last change. Try again in a moment."); return; }
+    if sync.pending_writes.count { app_toast(.INFO, "Still saving the last change. Try again in a moment."); return; }
     index := undo.steps.count - 1;
     step := *undo.steps[index];
     plan := undo_plan(step);

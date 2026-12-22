@@ -76,7 +76,7 @@ http_request :: (host: string, method: string, path: string, headers: string, bo
     if curl.curl_easy_setopt(handle, CURLOPT_PROTOCOLS_STR, "https".data) != 0 {
         set(CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);   // Before libcurl 7.85.
     }
-    set(CURLOPT_FOLLOWLOCATION, 0);
+    set(CURLOPT_FOLLOWLOCATION, 0);        // The headers, and the token in them, would go along.
     set(CURLOPT_USERAGENT, temp_c_string(agent));
     set(CURLOPT_ACCEPT_ENCODING, "".data);   // gzip and the rest curl knows: fewer bytes.
     set(CURLOPT_CONNECTTIMEOUT, 10);
@@ -104,6 +104,10 @@ http_request :: (host: string, method: string, path: string, headers: string, bo
     }
 
     code := curl.curl_easy_perform(handle);
+    if received.too_large {
+        result.error = copy_string("The response was too large.");
+        return result;
+    }
     if code != 0 return transport_error(result, code, to_string(error_text.data));
 
     status: s64;
@@ -158,10 +162,17 @@ give_back :: (handle: *void) {
 Received :: struct {
     ctx: *#Context;
     body: String_Builder;
+    total: s64;
+    too_large: bool;
     retry_after: s32;
 }
 
 on_body :: (data: *u8, size: u64, count: u64, received: *Received) -> u64 #c_call {
+    received.total += cast(s64) (size * count);
+    if received.total > MAX_RESPONSE_BYTES {
+        received.too_large = true;
+        return 0;   // Ends the transfer.
+    }
     push_context received.ctx.* {
         append(*received.body, data, cast(s64) (size * count));
     }

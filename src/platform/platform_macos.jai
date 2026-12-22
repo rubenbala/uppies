@@ -155,7 +155,10 @@ platform_wake :: () {
     if event msg_send(NSApp, sel.postEvent_atStart_, event, NO);   // Thread-safe.
 }
 
+// Opens a web address in the browser, or a folder in the Finder. Only https
+// addresses and absolute paths are opened.
 platform_open_url :: (url: string) {
+    if !begins_with(url, "https://") && !begins_with(url, "/") return;
     pool := objc_init(objc_alloc(NSAutoreleasePool));
     defer NSAutoreleasePool.drain(pool);
     // A local path (the data folder) isn't a URL: "Application Support"
@@ -284,7 +287,7 @@ platform_random_bytes :: (out: [] u8) -> bool {
 platform_aes_gcm_encrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8) -> cipher: [] u8, tag: [AES_TAG_SIZE] u8, ok: bool {
     tag: [AES_TAG_SIZE] u8;
     if key.count != AES_KEY_SIZE || nonce.count != AES_NONCE_SIZE return .[], tag, false;
-    cipher := NewArray(plain.count, u8, initialized = false);
+    cipher := NewArray(plain.count, u8, initialize = false);
     status := CCCryptorGCMOneshotEncrypt(kCCAlgorithmAES, key.data, xx key.count, nonce.data, xx nonce.count,
                                          non_null(aad), xx aad.count, non_null(plain), xx plain.count,
                                          non_null(cipher), tag.data, AES_TAG_SIZE);
@@ -296,7 +299,7 @@ platform_aes_gcm_encrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8)
 // wrong: nothing unauthenticated is ever returned.
 platform_aes_gcm_decrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, cipher: [] u8, tag: [AES_TAG_SIZE] u8) -> plain: [] u8, ok: bool {
     if key.count != AES_KEY_SIZE || nonce.count != AES_NONCE_SIZE return .[], false;
-    plain := NewArray(cipher.count, u8, initialized = false);
+    plain := NewArray(cipher.count, u8, initialize = false);
     tag_copy := tag;
     status := CCCryptorGCMOneshotDecrypt(kCCAlgorithmAES, key.data, xx key.count, nonce.data, xx nonce.count,
                                          non_null(aad), xx aad.count, non_null(cipher), xx cipher.count,

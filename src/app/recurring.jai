@@ -400,18 +400,11 @@ emit :: (out: *Recurring_State, s: *Store, charges: [] Charge, today: s64) {
     last_day := charges[charges.count - 1].day;
     period := cadence_days(f.cadence);
 
-    // Next: on the usual day of the month (the median of the last three, or
-    // the last one's when there are only two), or a period after the last.
+    // Next: on the usual day of the month, or a period after the last.
     next_day := last_day + period;
     months := cadence_months(f.cadence);
     if months {
-        days := occurrence_days(charges);
-        day_of_month := cast(s64) civil_from_days(last_day).day;
-        if days.count >= 3 {
-            recent: [3] s64;
-            for 0..2 recent[it] = civil_from_days(days[days.count - 1 - it]).day;
-            day_of_month = median(recent);
-        }
+        day_of_month := usual_day_of_month(occurrence_days(charges));
         month := month_key_from_day(last_day) + months;
         next_day = first_day_of_month(month) + min(day_of_month, days_in_month(month)) - 1;
     }
@@ -467,6 +460,28 @@ emit :: (out: *Recurring_State, s: *Store, charges: [] Charge, today: s64) {
     }
     series.amount = ifx latest.amount > 0 then expected else -expected;
     series.monthly = monthly_equivalent(expected, f.cadence);
+}
+
+// The day of the month a series keeps to, from its last three days (oldest
+// first): the median, or the last one's when there are only two. But a
+// charge on the 31st comes on the last day of a shorter month: when each is
+// on the latest of them or its own month's last day (30 Sep, 31 Oct, 30
+// Nov), it is the latest.
+usual_day_of_month :: (days: [] s64) -> s64 {
+    recent: [3] s64;
+    n := min(days.count, recent.count);
+    latest: s64;
+    for 0..n - 1 {
+        recent[it] = civil_from_days(days[days.count - 1 - it]).day;
+        latest = max(latest, recent[it]);
+    }
+    month_end := true;
+    for 0..n - 1 {
+        if recent[it] == latest continue;
+        if recent[it] != days_in_month(month_key_from_day(days[days.count - 1 - it])) month_end = false;
+    }
+    if month_end return latest;
+    return ifx n < 3 then recent[0] else median(recent);
 }
 
 same_price :: (a: s64, b: s64) -> bool { return abs(a - b) <= max(50, b / 50); }   // 50c or 2%.

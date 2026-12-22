@@ -272,6 +272,13 @@ renderer backend in `renderer.jai` (or Vulkan with that platform's surface), fon
 `store.version`; `app/analytics.jai`, `app/recurring.jai` and each page's cached rows recompute
 only when the version (or a filter) changes.
 
+Changes to categories and tags show at once and go to Up ahead of any paging, in the order they were
+made; two to the same transaction never go out together, so Up ends with the latest. Each is a
+`Pending_Write` until it is answered: a refused one is put back, and closing the app waits up to 5 s
+for those still out. A refresh numbers its requests, and once it fails the rest of its replies are
+dropped. The self-test plays the network workers itself (`test_sync`) to check failed, late and
+unreadable replies.
+
 **Recurring payments.** The API has no scheduled payments (only the Open Banking API does, and
 card subscriptions are charged by the merchant anyway), so `app/recurring.jai` finds them in the
 history. It groups transactions by account, merchant and direction (leaving out transfers,
@@ -312,7 +319,8 @@ another token is rejected. Test runs can use `-data-dir PATH` and `-cache-demo`.
 
 Timers (caret blink, tooltip delay, toasts, auto-refresh, relative times) don't keep the loop
 running: they call `ui_wake_at`, and the loop sleeps until then. `ui.time` is wall-clock;
-animations step by `dt`.
+animations step by `dt`. Minimized, nothing is drawn, but the loop still wakes for replies and
+timers (`app_background_update`), so refreshing and saving carry on.
 
 ## Printing
 

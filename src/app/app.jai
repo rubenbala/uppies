@@ -102,6 +102,7 @@ app_init :: (start_demo := false) {
         sync_start(token, false);
         app.connect.auto_connecting = true;
     }
+    wipe_and_free(*token);
     // Opened on saved data: the console is there from the first frame, no
     // fade in from the connect screen.
     if sync.from_saved app.console_t = 1;
@@ -117,7 +118,7 @@ app_frame :: () {
     recurring_update(app.today);
     theme_update();
     // Relative times ("3m ago") stay current: a frame a minute is enough.
-    ui_wake_at(ui.time + 60 - fmod_cycling(cast(float) app.now.utc_seconds, 60.0));
+    ui_wake_at(ui.time + 60 - app.now.utc_seconds % 60);
 
     full := rect(0, 0, xx platform.width, xx platform.height);
     draw_rect(full, theme.background);
@@ -149,6 +150,19 @@ app_frame :: () {
     app.was_animating = ui.animating;
 }
 
+// The frame's work without the frame, while the window is minimized: takes
+// replies, refreshes and saves on time.
+app_background_update :: () {
+    ui.time = seconds_since_init();
+    ui.wake_at = 0;   // Whoever still needs a wake asks again.
+    ui.animating = false;
+    app.now = platform_local_time();
+    app.today = floor_div(app.now.utc_seconds + app.now.offset_minutes * 60, SECONDS_PER_DAY);
+    sync_update();
+    local_data_update();
+    if ui.animating ui.wake_at = ui.time;   // A wake asked for at a time already past: again at once.
+}
+
 app_toast :: (kind: Toast_Kind, text: string, undo: u32 = 0) {
     // The same message twice in a row just refreshes the first.
     for * app.toasts if it.text == text && !it.leaving { it.born = ui.time; it.undo = undo; return; }
@@ -167,6 +181,7 @@ app_on_connected :: () {
         // Unticked: forget a token saved before, or it would connect next time anyway.
         if settings.remember_token token_save(sync.token);
         else token_forget();
+        buffer_wipe(*app.connect.token);   // Up took it: the field needn't keep it.
     }
     settings_save();
     if !app.keep_page select_page(.OVERVIEW);
@@ -510,9 +525,9 @@ draw_status_bar :: (area: Rect) {
             item(*r, tprint("% since %", ifx sync.history_complete then "History" else "Loaded", format_date(oldest)), theme.text_muted);
         }
     }
-    if sync.pending_writes > 0 {
+    if sync.pending_writes.count {
         sep(*r);
-        item(*r, tprint("Saving % change%…", sync.pending_writes, ifx sync.pending_writes == 1 then "" else "s"), theme.held);
+        item(*r, tprint("Saving % change%…", sync.pending_writes.count, ifx sync.pending_writes.count == 1 then "" else "s"), theme.held);
     }
 
     hints := tprint("% pages · / search · F5 refresh · Tab focus", shortcut("1–8"));
@@ -646,7 +661,7 @@ draw_confirm :: () {
                 case .DISCONNECT;
                     token_forget();
                     sync_disconnect();
-                    app.connect.token.count = 0;
+                    buffer_wipe(*app.connect.token);
                 case .DELETE_LOCAL_DATA;
                     sync_reload_all();   // Deletes the file, then downloads everything.
                     app_toast(.INFO, "Local data deleted. Downloading everything from Up again.");

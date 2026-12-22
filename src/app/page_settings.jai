@@ -81,7 +81,7 @@ draw_connection_panel :: (r: Rect, st: *Settings_State) {
         token := trim(buffer_string(*st.new_token));
         if (ui_button("Reconnect##settings", go, .PRIMARY, enabled = token.count > 0) || (submitted && token.count)) {
             sync_start(token, false);
-            st.new_token.count = 0;
+            buffer_wipe(*st.new_token);
         }
         cut_top(*inner, px(6));
     }

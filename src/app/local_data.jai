@@ -81,6 +81,14 @@ local_data_update :: () {
     else ui_wake_at(local_data.last_change + QUIET_BEFORE_SAVE);
 }
 
+// What is saved is out of date though the store hasn't changed: a write to Up
+// was answered (see sync_meta).
+local_data_touch :: () {
+    if !local_data.dirty local_data.changed_at = ui.time;
+    local_data.dirty = true;
+    local_data.last_change = ui.time;
+}
+
 local_data_save :: () {
     if !local_data_enabled() || !worth_saving() return;
     store_file_save(*store, sync_meta(), store_secret());

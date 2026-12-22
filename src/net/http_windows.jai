@@ -14,6 +14,14 @@ http_init :: (user_agent: string) -> bool {
         return false;
     }
     WinHttpSetTimeouts(session, 10_000, 10_000, 20_000, 30_000);
+    // Redirects aren't followed: the headers, and the token in them, would go
+    // along to wherever one points. The API has none; one is a failed request.
+    redirects: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if !WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, *redirects, size_of(u32)) {
+        log_error("Could not turn off HTTP redirects (%).\n", GetLastError());
+        http_shutdown();
+        return false;
+    }
     decompression: u32 = WINHTTP_DECOMPRESSION_FLAG_ALL;
     WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION_FLAGS, *decompression, size_of(u32));   // gzip pages: fewer bytes.
     return true;
@@ -72,10 +80,17 @@ http_request :: (host: string, method: string, path: string, headers: string, bo
     builder: String_Builder;
     builder.allocator = temp;
     buffer: [16384] u8;
+    total: s64;
     while true {
         read: u32;
         if !WinHttpReadData(request, buffer.data, buffer.count, *read) return transport_error(result, "read");
         if read == 0 break;
+        total += read;
+        if total > MAX_RESPONSE_BYTES {
+            result.status = 0;
+            result.error = copy_string("The response was too large.");
+            return result;
+        }
         append(*builder, buffer.data, read);
     }
     result.body = builder_to_string(*builder);
@@ -118,6 +133,8 @@ WINHTTP_QUERY_RETRY_AFTER           :: 36;
 WINHTTP_QUERY_FLAG_NUMBER           :: 0x20000000;
 WINHTTP_OPTION_DECOMPRESSION_FLAGS  :: 118;
 WINHTTP_DECOMPRESSION_FLAG_ALL      :: 3;
+WINHTTP_OPTION_REDIRECT_POLICY       :: 88;
+WINHTTP_OPTION_REDIRECT_POLICY_NEVER :: 0;
 
 WinHttpOpen :: (agent: *u16, access_type: u32, proxy: *u16, proxy_bypass: *u16, flags: u32) -> HINTERNET #foreign winhttp;
 WinHttpConnect :: (session: HINTERNET, server: *u16, port: u16, reserved: u32) -> HINTERNET #foreign winhttp;

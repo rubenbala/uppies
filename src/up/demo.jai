@@ -350,7 +350,13 @@ demo_generate :: () {
             if it.name == "Netflix" && day > demo.today - 40 price = 2299;   // Went up just now.
             purchase(SPENDING, it.name, it.raw, it.category, price, at(midnight, 4, 20), it.method, it.txn_type);
         }
-        if (day - start) % 365 == 100 purchase(SPENDING, "Amazon Prime", "AMAZON PRIME AU SYDNEY", "tv-and-music", 7900, at(midnight, 6, 0), "CARD_ON_FILE", "Purchase");
+        if (day - start) % 365 == 100 {
+            // The yearly renewal must go through (the self-test looks for two
+            // of them): when Spending runs low, $100 comes over from savings
+            // first. How low it runs depends on the calendar, so on the date.
+            if g_balances[SPENDING] < 7900 + 2500 transfer(EMERGENCY, SPENDING, 10000, at(midnight, 5, 40));
+            purchase(SPENDING, "Amazon Prime", "AMAZON PRIME AU SYDNEY", "tv-and-music", 7900, at(midnight, 6, 0), "CARD_ON_FILE", "Purchase");
+        }
         if (day - start) % 14 == 9 purchase(SPENDING, "Anytime Fitness", "ANYTIME FITNESS RICHMOND", "fitness-and-wellbeing", 3295, at(midnight, 5, 0), "", "Direct Debit");
 
         // Quarterly bills, paid from Spending after a top-up from Bills.

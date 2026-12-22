@@ -721,7 +721,15 @@ copy_runtime_files :: () {
         for DLLS {
             src := tprint("%/%", compiler_dir, it);
             dst := tprint("%/%/%", #filepath, OUTPUT_DIR, path_filename(it));
-            if !file_exists(dst) && !copy_file(src, dst) log_error("Could not copy % to %\n", src, dst);
+            // Whenever it differs, so a newer one gets there too.
+            wanted, readable := read_entire_file(src);
+            if !readable { log_error("Could not read %\n", src); continue; }
+            present: string;
+            if file_exists(dst) present = read_entire_file(dst);
+            if present == wanted continue;
+            if copy_file(src, dst) continue;
+            if present log("Could not replace % (is Uppies running?): keeping the older one.\n", dst);
+            else log_error("Could not copy % to %\n", src, dst);
         }
     }
 

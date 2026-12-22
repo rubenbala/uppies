@@ -196,7 +196,16 @@ platform_save_file_dialog :: (title: string, suggested_name: string, type_name: 
     if !ran return free_path(folder, suggested_name, extension), true;
     chosen = trim_right(chosen, "\r\n");
     if !chosen return "", false;
-    if !ends_with(to_lower_copy(chosen,, temp), tprint(".%", extension)) chosen = tprint("%.%", chosen, extension);
+    if !ends_with(to_lower_copy(chosen,, temp), tprint(".%", extension)) {
+        // The dialog asked about replacing the name as typed, not this one:
+        // if it is taken, the next that is free.
+        typed := chosen;
+        chosen = tprint("%.%", typed, extension);
+        if file_exists(chosen) {
+            name := path_filename(typed);
+            chosen = free_path(slice(typed, 0, typed.count - name.count - 1), name, extension);
+        }
+    }
     return chosen, true;
 }
 
@@ -301,7 +310,7 @@ platform_aes_gcm_encrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, plain: [] u8)
     ctx := crypto.EVP_CIPHER_CTX_new();
     if !ctx return .[], tag, false;
     defer crypto.EVP_CIPHER_CTX_free(ctx);
-    cipher := NewArray(plain.count, u8, initialized = false);
+    cipher := NewArray(plain.count, u8, initialize = false);
     n: s32;
     ok := crypto.EVP_EncryptInit_ex(ctx, crypto.EVP_aes_256_gcm(), null, null, null) == 1
        && crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, AES_NONCE_SIZE, null) == 1
@@ -321,7 +330,7 @@ platform_aes_gcm_decrypt :: (key: [] u8, nonce: [] u8, aad: [] u8, cipher: [] u8
     ctx := crypto.EVP_CIPHER_CTX_new();
     if !ctx return .[], false;
     defer crypto.EVP_CIPHER_CTX_free(ctx);
-    plain := NewArray(cipher.count, u8, initialized = false);
+    plain := NewArray(cipher.count, u8, initialize = false);
     tag_copy := tag;
     n: s32;
     ok := crypto.EVP_DecryptInit_ex(ctx, crypto.EVP_aes_256_gcm(), null, null, null) == 1

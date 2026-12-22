@@ -180,6 +180,7 @@ main :: () {
     late_cpu_ms, late_cpu_max: float;
 
     last_dpi_scale := platform.dpi_scale;
+    was_minimized := false;
     while !platform.quit_requested {
         if quit_after > 0 {
             t := seconds_since_init();
@@ -201,6 +202,20 @@ main :: () {
             // the new pixel sizes.
             last_dpi_scale = platform.dpi_scale;
             fonts_clear_cache();
+        }
+
+        if platform.minimized {
+            // Nothing to draw, but replies and timers (refreshing, saving)
+            // are still seen to. Leaving a due timer standing would also
+            // keep the wait below from ever sleeping.
+            was_minimized = true;
+            if platform.needs_redraw || timer_due() {
+                platform.needs_redraw = false;
+                app_background_update();
+            }
+        } else if was_minimized {
+            was_minimized = false;
+            platform.needs_redraw = true;
         }
 
         if platform.minimized || !wants_frame() {
@@ -228,13 +243,20 @@ main :: () {
             platform_sleep_until(clock.last_time + 1.0 / app.max_fps);
         }
     }
+    sync_finish_writes();   // Before saving: a refused change is put back first.
     local_data_shutdown();
 }
 
-// Something to show: input arrived, an animation is in flight, or the app
-// renders continuously (benchmarking).
+// Something to show: input arrived, an animation is in flight, a timer is
+// due, or the app renders continuously (benchmarking).
 wants_frame :: () -> bool {
-    return platform.needs_redraw || clock.settle_frames > 0 || ui.animating || app.continuous_rendering || scripted();
+    return platform.needs_redraw || clock.settle_frames > 0 || ui.animating || timer_due() || app.continuous_rendering || scripted();
+}
+
+// The time something asked for with ui_wake_at has come. The frame it gets
+// clears it (ui_begin_frame) and whoever still needs one asks again.
+timer_due :: () -> bool {
+    return ui.wake_at > 0 && seconds_since_init() >= ui.wake_at;
 }
 
 // A -script run is in progress (never, in a bundled build).

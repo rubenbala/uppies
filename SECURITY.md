@@ -5,7 +5,8 @@ it has downloaded, so security reports are welcome and taken seriously.
 
 ## What Uppies can and cannot do
 
-- It talks only to `api.up.com.au`, over HTTPS. The token is never sent anywhere else.
+- It talks only to `api.up.com.au`, over HTTPS, and doesn't follow redirects. The token is never sent
+  anywhere else.
 - The Up API does not allow moving money, so Uppies cannot. It can change transaction categories
   and tags and create, ping and delete webhooks.
 - If you choose "Remember on this PC", the token is stored encrypted with Windows DPAPI in

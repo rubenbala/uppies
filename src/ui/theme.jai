@@ -171,19 +171,34 @@ theme_load_fonts :: () -> bool {
     if !fonts.numeric  fonts.numeric  = fonts.semibold;
     // Each fallback is tried in order for code points the UI font lacks.
     for FONT_FALLBACK_CANDIDATES fonts_add_fallback(load_font_candidate(it));
-    #if OS != .WINDOWS resolve_symbol_icons();
+    #if OS == .WINDOWS {
+        for MDL2_ALTERNATIVES mdl2_alternative_used[it_index] = !font_has_glyph(fonts.icons, cast(u32) it.icon);
+    } else {
+        resolve_symbol_icons();
+    }
     return true;
 }
 
 // The code point that draws an icon in fonts.icons.
 icon_code_point :: (icon: Icon) -> u32 {
-    #if OS != .WINDOWS {
+    #if OS == .WINDOWS {
+        for MDL2_ALTERNATIVES if it.icon == icon && mdl2_alternative_used[it_index] return it.code_point;
+    } else {
         if !icons_are_mdl2 {
             for SYMBOL_ICONS if it.icon == icon return symbol_icon_code_points[it_index];
             return 0;
         }
     }
     return cast(u32) icon;
+}
+
+#if OS == .WINDOWS {
+    // Stand-ins for icons the Segoe MDL2 Assets of older Windows 10 lacks
+    // (LTSC 2021's has no crossed-out eye), used only when it does.
+    MDL2_ALTERNATIVES :: struct { icon: Icon; code_point: u32; }.[
+        .{.HIDE, 0xE72E},   // Lock.
+    ];
+    mdl2_alternative_used: [MDL2_ALTERNATIVES.count] bool;
 }
 
 // How much larger icons are drawn than asked: the Unicode symbols standing
