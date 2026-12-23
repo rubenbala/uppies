@@ -51,7 +51,7 @@
 
 // The one place the version lives: the program gets it as APP_VERSION (the
 // About panel, the User-Agent), and so does the macOS bundle's Info.plist.
-APP_VERSION :: "1.0.2";
+APP_VERSION :: "1.0.3";
 
 APP_NAME :: "Uppies";
 APP_ID   :: "au.net.ruben.uppies";   // The macOS bundle identifier; the Linux desktop entry and icon name.

@@ -70,8 +70,8 @@ Uppies is new and isn't code-signed yet. Click **More info**, then **Run anyway*
 
 Each download has a `.sha256` file next to it on the release page, holding its SHA-256 checksum.
 To check your download is exactly the one released, compare that with what
-`Get-FileHash Uppies-1.0.2-setup.exe` prints in PowerShell, `shasum -a 256 Uppies-1.0.2-mac.dmg`
-in the Mac's Terminal, or `sha256sum -c Uppies-1.0.2-linux-x86_64.tar.gz.sha256` on Linux.
+`Get-FileHash Uppies-1.0.3-setup.exe` prints in PowerShell, `shasum -a 256 Uppies-1.0.3-mac.dmg`
+in the Mac's Terminal, or `sha256sum -c Uppies-1.0.3-linux-x86_64.tar.gz.sha256` on Linux.
 
 ## Your money and your privacy
 
