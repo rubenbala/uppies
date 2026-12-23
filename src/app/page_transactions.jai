@@ -334,6 +334,10 @@ draw_search :: (st: *Transactions_State, r: Rect) -> changed: bool {
     list_id := search_list_id();
     changed := false;
 
+    // A press outside the list closed it and went no further, so it didn't take the keyboard
+    // from the field as a press elsewhere does. Do that here, or the list would open again.
+    if ui.popup_dismissed == list_id && ui.focus == id ui.focus = 0;
+
     // The field would take these keys itself, so the list and the pills see them first.
     if ui.focus == id {
         if ui.popup == list_id {

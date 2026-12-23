@@ -93,6 +93,7 @@ UI_State :: struct {
     popup_t:      float;
     popup_opened: u64;       // Frame it opened.
     popup_drawn:  bool;
+    popup_dismissed: UI_Id;  // The popup a press outside it closed this frame (0 = none).
     popup_highlight: int = -1;
     popup_scroll: Scroll;
     in_overlay:   bool;
@@ -157,6 +158,7 @@ ui_begin_frame :: (dt: float, time: float64) {
     ui.mouse_moved = input.mouse_x != ui.last_mouse_x || input.mouse_y != ui.last_mouse_y;
     ui.last_mouse_x, ui.last_mouse_y = input.mouse_x, input.mouse_y;
     ui.popup_drawn = false;
+    ui.popup_dismissed = 0;
 
     // Double clicks.
     if input.mouse_pressed[Mouse_Button.LEFT] {
@@ -173,6 +175,7 @@ ui_begin_frame :: (dt: float, time: float64) {
         mx, my := input.mouse_x, input.mouse_y;
         if !rect_contains(ui.popup_rect, mx, my) {
             on_anchor := rect_contains(ui.popup_anchor, mx, my);
+            if !on_anchor ui.popup_dismissed = ui.popup;
             ui_close_popup();
             if !on_anchor input.mouse_pressed[Mouse_Button.LEFT] = false;
             else ui.popup_opened = ui.frame;   // So the anchor doesn't reopen it this frame.
