@@ -700,6 +700,22 @@ test_sync :: () -> int {
         check(!sync.refreshing && !sync.error.count && store.transactions.count == loaded, "sync: and the next one works");
     }
 
+    // An automatic refresh Up refuses waits for the next one, instead of
+    // starting again at once.
+    settings.auto_refresh = 1;
+    ui.time = seconds_since_init();
+    sync.next_auto = ui.time - 1;
+    sync_update();
+    refused := 0;
+    while refused < 20 {
+        req := api_start_next();
+        if !req break;
+        refused += 1;
+        answer(req, 403, "{}");
+    }
+    check(refused == 2 && !sync.refreshing && sync.next_auto > ui.time, tprint("sync: a refused automatic refresh isn't repeated at once (% requests)", refused));
+    settings.auto_refresh = 0;
+
     // Starting over with a change still out.
     categorise(ids[0], "groceries");
     late = api_start_next();

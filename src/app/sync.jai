@@ -949,7 +949,11 @@ refresh_failed :: (req: *Api_Request, message: string, again: bool) {
     sync.error_status = req.result.status;
     if req.result.status == 401 sync.auth_failed = true;
     // Try again on the next automatic refresh, or sooner when it was transient.
+    // The one that just failed was due: left standing, it would start again at
+    // once, and keep on.
+    minutes := AUTO_REFRESH_MINUTES[settings.auto_refresh];
     if again sync.next_auto = ui.time + 30;
+    else     sync.next_auto = ifx minutes > 0 then ui.time + minutes * 60 else 0;
     if sync.refresh_manual app_toast(.ERROR, tprint("Refresh failed: %", message));
 }
 

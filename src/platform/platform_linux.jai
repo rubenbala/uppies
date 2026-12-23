@@ -49,6 +49,11 @@ platform_init :: (title: string, logical_width: int, logical_height: int) -> boo
     linux_context = context;
     setlocale(LC_CTYPE, "");   // Text input composes in the user's locale.
 
+    // Writing to a pipe or socket whose other end has closed is an error to
+    // handle, not the end of the app: whoever pastes from us may give up half
+    // way (Wayland), and libcurl leaves this to us (CURLOPT_NOSIGNAL).
+    POSIX.signal(POSIX.SIGPIPE, POSIX.SIG_IGN);
+
     linux_wake_fd = POSIX.eventfd(0, xx ((cast(u32) POSIX.EFD.CLOEXEC) | (cast(u32) POSIX.EFD.NONBLOCK)));
     if linux_wake_fd < 0 {
         log_error("Could not create an eventfd.\n");
@@ -503,6 +508,7 @@ spawn_detached :: (args: [] string) -> bool {
     if pid == 0 {
         if POSIX.fork() == 0 {
             POSIX.setsid();
+            POSIX.signal(POSIX.SIGPIPE, POSIX.SIG_DFL);   // Ignoring it (platform_init) would be inherited.
             POSIX.execvp(argv[0], argv.data);
             POSIX._exit(127);
         }

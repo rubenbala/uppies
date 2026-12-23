@@ -770,7 +770,7 @@ draw_connect_screen :: (full: Rect) {
     bottom := cut_bottom(*inner, px(58));
     ui_divider(bottom.x, bottom.y, bottom.w, theme.border);
     cut_top(*bottom, px(14));
-    sample_r := cut_left(*bottom, px(170));
+    sample_r := cut_left(*bottom, max(px(170), ui_button_width("Explore with sample data", .LIGHTNING)));   // Wider in some of Linux's fonts.
     sample_r.h = px(30);
     if ui_button("Explore with sample data", sample_r, .SECONDARY, .LIGHTNING, enabled = !connecting) sync_start("", true);
     note := rect(bottom.x + px(14), bottom.y, bottom.w - px(14), px(30));
